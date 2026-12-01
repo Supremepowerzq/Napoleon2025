@@ -240,7 +240,7 @@ def test_full_inspection_layer2_is_conservative_and_stage_gated() -> None:
     assert decision.junction_corr_m2 == 0.0
 
 
-def test_full_inspection_layer3_interrupts_returns_and_resumes() -> None:
+def test_full_inspection_layer3_interrupts_and_requires_operator_confirmation() -> None:
     controller = AutoNavController(
         demo_dir=DEMO_DIR,
         motor_group=None,
@@ -251,7 +251,7 @@ def test_full_inspection_layer3_interrupts_returns_and_resumes() -> None:
     assert controller.enable_obstruction is True
 
     current = (0.0, 0.0, 0.0)
-    timestamp = time.monotonic()
+    timestamp = time.monotonic() - 0.05
 
     # 小目标不能抢占 Layer 1。
     for index in range(OBSTRUCTION_TRIGGER_FRAMES + 2):
@@ -327,7 +327,7 @@ def test_full_inspection_layer3_interrupts_returns_and_resumes() -> None:
         assert held.obstruction_clear_frames == 0
         assert controller._player.current_step == checkpoint_step
 
-    # 连续新帧确认目标消失后，返回断点。
+    # 连续新帧丢失目标后，等待操作者核对并授权回位。
     for index in range(OBSTRUCTION_CLEAR_FRAMES):
         timestamp += 0.001
         no_obstruction["visual_timestamp"] = timestamp
@@ -336,18 +336,20 @@ def test_full_inspection_layer3_interrupts_returns_and_resumes() -> None:
         if index < OBSTRUCTION_CLEAR_FRAMES - 1:
             assert decision.mode == NavMode.CLEARING
         assert controller._player.current_step == checkpoint_step
-    assert decision.mode == NavMode.RETURNING
+    assert decision.mode == NavMode.WAIT_RETURN
+    assert not decision.active
+    assert controller.confirm_checkpoint(NavMode.WAIT_RETURN, current, no_obstruction)
 
-    # 模拟电机跟随返回目标；到位需连续稳定若干帧才恢复。
+    # 电机到位后，仍须等待操作者确认当前画面。
     for _ in range(200):
         decision = controller.step(current, dict(no_obstruction))
         current = (decision.target_m0, decision.target_m1, decision.target_m2)
-        if decision.mode == NavMode.NAVIGATING:
+        if decision.mode == NavMode.WAIT_RESUME:
             break
-    assert decision.mode == NavMode.NAVIGATING
+    assert decision.mode == NavMode.WAIT_RESUME
     assert decision.checkpoint_step == checkpoint_step
     assert controller._player.current_step == checkpoint_step
-    assert decision.obstruction_gate_reason == "resumed"
+    assert controller.confirm_checkpoint(NavMode.WAIT_RESUME, current, no_obstruction)
 
     # 续航后的下一步从原断点继续，而不是重新从轨迹起点播放。
     timestamp += 0.001

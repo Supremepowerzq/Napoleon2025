@@ -93,6 +93,9 @@ def update_visual_features(**kwargs):
         )
     """
     with _vis_lock:
+        # A camera publisher without a snapshot must never inherit an older frame.
+        _visual_features.pop("checkpoint_frame", None)
+        _visual_features.pop("checkpoint_frame_timestamp", None)
         _visual_features.update(kwargs)
         # 使用单调时钟供 AutoNav 判断视觉数据是否停更；不写入演示文件。
         _visual_features["visual_timestamp"] = time.monotonic()

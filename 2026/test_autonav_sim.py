@@ -304,67 +304,18 @@ def scenario_3_obstruction_handling():
     check(np.allclose(oh.checkpoint.motor_angles, [-100, 20, -50], atol=0.1),
           "断点电机角度正确")
 
-    # 3.3 启动清除
-    log("\n3.3 启动清除...", "INFO")
-    oh.start_clearing(current_motor_angles=(-100.0, 20.0, -50.0))
-    check(oh.state == HandlerState.CLEARING, "切换到 CLEARING 模式")
-
-    # 3.4 阻塞物追踪
-    log("\n3.4 阻塞物追踪...", "INFO")
-    for i in range(5):
-        d = oh.update(
-            obstruction_detected=True,
-            obstruction_cx=0.3,
-            obstruction_cy=0.1,
-            depth_mean_mm=50.0,
-            current_motor_angles=(-100.0 + i, 25.0, -55.0),
-        )
-        check(d.state == HandlerState.CLEARING,
-              f"第 {i+1} 帧持续追踪",
-              f"state={d.state.value}, info={d.info[:30]}")
-
-    # 3.5 阻塞物消失 → RETURNING
-    log("\n3.5 阻塞物消失判定...", "INFO")
-    for i in range(OBSTRUCTION_CLEAR_FRAMES + 2):
-        d = oh.update(
-            obstruction_detected=False,
-            obstruction_cx=0.0,
-            obstruction_cy=0.0,
-            depth_mean_mm=50.0,
-            current_motor_angles=(-100.0, 25.0, -55.0),
-        )
-        if d.state == HandlerState.RETURNING:
-            check(True, f"连续 {i+1} 帧无检测 → RETURNING",
-                  f"d.state={d.state.value}")
-            break
-    else:
-        check(False, "应切换到 RETURNING 模式")
-
-    # 3.6 返回断点
-    log("\n3.6 返回断点...", "INFO")
-    # 模拟逐步接近断点
-    cur = [-90.0, 22.0, -52.0]  # 初始位置（接近断点）
-    while True:
-        d = oh.update(
-            obstruction_detected=False,
-            obstruction_cx=0.0,
-            obstruction_cy=0.0,
-            depth_mean_mm=50.0,
-            current_motor_angles=tuple(cur),
-        )
-        if d.state == HandlerState.IDLE and d.resumed:
-            check(True, "到达断点 → resumed=True",
-                  f"最终位置误差 < {RETURN_TOLERANCE_DEG}°")
-            break
-        # 更新位置向断点靠近
-        cur[0] += (oh.checkpoint.motor_angles[0] - cur[0]) * 0.3
-        cur[1] += (oh.checkpoint.motor_angles[1] - cur[1]) * 0.3
-        cur[2] += (oh.checkpoint.motor_angles[2] - cur[2]) * 0.3
-
-        # 防止死循环
-        if len([d]) > 50:
-            check(False, "返回断点超时")
-            break
+    cur = (-100.0, 20.0, -50.0)
+    oh.start_clearing(cur)
+    tracking = oh.update(True, 0.3, 0.1, 50.0, cur)
+    check(tracking.delta_m0 == 0, "追踪固定插入轴")
+    for _ in range(OBSTRUCTION_CLEAR_FRAMES):
+        decision = oh.update(False, 0.0, 0.0, 50.0, cur)
+    check(decision.state == HandlerState.WAIT_RETURN, "目标丢失后等待回位确认")
+    if not check(oh.confirm(cur), "人工确认后允许回位"):
+        return
+    for _ in range(oh.return_stable_frames):
+        decision = oh.update(False, 0.0, 0.0, 50.0, cur)
+    check(decision.state == HandlerState.WAIT_RESUME, "回位后等待续航确认")
 
 
 # ════════════════════════════════════════════════════════════════

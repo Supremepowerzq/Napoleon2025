@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import math
 parent_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(parent_path)
 
@@ -60,6 +61,8 @@ try:
         list_inspection_source_files as _list_inspection_source_files,
     )
     from AutoNav.config import (
+        CHECKPOINT_MANUAL_MAX_SPEED,
+        CHECKPOINT_TRACE_SAMPLE_INTERVAL_S,
         INSPECTION_ORIGIN_TOLERANCE as _INSPECTION_ORIGIN_TOLERANCE,
         NAV_MOTOR_MAX_SPEED as _AUTONAV_MOTOR_SPEED,
         PLAYBACK_SPEED as _AUTONAV_DEFAULT_SPEED,
@@ -829,7 +832,7 @@ class VoiceStatusWindow:
                 bg="white", activebackground="white", font=("Microsoft YaHei", 9),
             ).pack(side=tk.LEFT, padx=(0, 15))
             tk.Checkbutton(
-                layer_frame, text="Layer 3 阻塞物清除", variable=self.nav_layer3_var,
+                layer_frame, text="Layer 3 阻塞物追踪", variable=self.nav_layer3_var,
                 bg="white", activebackground="white", font=("Microsoft YaHei", 9),
             ).pack(side=tk.LEFT)
             tk.Label(
@@ -889,6 +892,16 @@ class VoiceStatusWindow:
                 command=self._on_nav_stop
             )
             self.nav_stop_btn.pack(side=tk.LEFT, padx=5)
+
+            self.nav_checkpoint_btn = RoundedButton(
+                nav_btn_frame, text="继续", width=144, height=35,
+            )
+            self.nav_checkpoint_btn.pack(side=tk.LEFT, padx=5)
+
+            self.nav_retreat_btn = RoundedButton(
+                nav_btn_frame, text="撤回原点", width=120, height=35,
+            )
+            self.nav_retreat_btn.pack(side=tk.LEFT, padx=5)
 
             # 导航进度显示
             nav_progress_frame = tk.Frame(nav_frame, bg="#f8f9fa", relief=tk.RIDGE, bd=1)
@@ -1065,7 +1078,7 @@ class VoiceStatusWindow:
             ).pack(side=tk.LEFT, padx=(0, 10))
             tk.Checkbutton(
                 inspection_action_frame,
-                text="启用 Layer 3 阻塞物清除",
+                text="启用 Layer 3 阻塞物追踪",
                 variable=self.nav_layer3_var,
                 bg="#f4f8ff",
                 activebackground="#f4f8ff",
@@ -1605,7 +1618,31 @@ class VoiceStatusWindow:
             step = data.get("step", 0)
             total = data.get("total", 0)
             info = data.get("info", "")
-            
+            expected = data.get("checkpoint_prompt", "")
+            checkpoint_btn = getattr(self, "nav_checkpoint_btn", None)
+            if checkpoint_btn:
+                label = {
+                    "capturing_checkpoint": "正在保存断点",
+                    "retreating": "正在撤回原点",
+                    "returning": "正在返回断点",
+                    "wait_return": "返回断点",
+                    "wait_recovery_view": "等待实时画面",
+                    "wait_resume": "确认继续巡检",
+                }.get(expected, "继续")
+                if expected in ("wait_retreat", "wait_return", "wait_resume", "paused"):
+                    checkpoint_btn.command = lambda: self._on_command("nav_checkpoint_continue")
+                else:
+                    checkpoint_btn.command = None
+                if checkpoint_btn.text != label:
+                    checkpoint_btn.text = label
+                    checkpoint_btn._draw()
+            retreat_btn = getattr(self, "nav_retreat_btn", None)
+            if retreat_btn:
+                retreat_btn.command = (
+                    (lambda: self._on_command("nav_checkpoint_wait_retreat"))
+                    if expected == "wait_retreat" else None
+                )
+
             if self.nav_status_var:
                 self.nav_status_var.set(f"状态: {status}")
             if self.nav_progress_var:
@@ -2061,7 +2098,7 @@ class MotorGroup2025:
         except Exception as exc:
             print(f"{get_time()}-M1启动初始化异常: {exc}")
 
-    def get_angles(self) -> tuple:
+    def get_angles(self, *, strict: bool = False) -> tuple:
         """获取各电机当前角度（度）"""
         with self.serial_lock:
             try:
@@ -2072,6 +2109,8 @@ class MotorGroup2025:
                 # 返回位置信息
                 return (self.m0.position, self.m1.position, self.m2.position)
             except (ValueError, Exception) as exc:
+                if strict:
+                    raise
                 # 如果更新状态失败，返回上次已知的位置或默认值
                 print(f"{get_time()}-获取角度失败: {exc}")
                 try:
@@ -2237,7 +2276,7 @@ class MotorGroup2025:
             except (ValueError, Exception) as exc:
                 print(f"{get_time()}-电机M2控制错误: {exc}")
 
-    def set_motor_position(self, motor_id: int, target_angle: float, max_speed: Optional[float] = None) -> None:
+    def set_motor_position(self, motor_id: int, target_angle: float, max_speed: Optional[float] = None, *, strict: bool = False) -> None:
         """位置控制接口，提供串口锁保护"""
         motor_map = {0: self.m0, 1: self.m1, 2: self.m2}
         motor = motor_map.get(motor_id)
@@ -2250,6 +2289,8 @@ class MotorGroup2025:
                     kwargs["max_speed"] = max_speed
                 motor.set_position(target_angle, **kwargs)
             except (ValueError, Exception) as exc:
+                if strict:
+                    raise
                 print(f"{get_time()}-电机{motor_id:02d}位置控制错误: {exc}")
 
     def angle_return(self) -> bool:
@@ -2615,6 +2656,8 @@ class VisionRobotStateMachine:
             return
 
         if self._is_action_playing():
+            if self._autonav is not None and self._autonav.recording_manual_trace:
+                self._autonav.discard_manual_trace()
             # 动作导航期间禁止手动控制，优先保证导航指令
             if self.bc_collector is not None and self.bc_collector.is_recording:
                 self.bc_collector.collect_frame()
@@ -2632,6 +2675,7 @@ class VisionRobotStateMachine:
             pass
 
         self._apply_manual_motion(forward_speed, horizontal_speed, vertical_speed)
+        self._sample_manual_checkpoint_trace()
 
         # BC 专家演示采集
         if self.bc_collector is not None and self.bc_collector.is_recording:
@@ -2708,16 +2752,25 @@ class VisionRobotStateMachine:
     def loop_ai_auto(self) -> None:
         """
         AI 自主巡检模式（AutoNav 序列导航版）：
-          - 手柄 START / B / LB → 退出到空闲
+          - 巡检运行时 START / B / LB 停止，断点待命时 START 切手动
           - AutoNavController 每帧输出电机目标（M0/M1/M2）
-          - 集成 Layer1 序列导航 + Layer2 岔口引导 + Layer3 阻塞物清除
+          - 集成 Layer1 序列导航 + Layer2 岔口引导 + Layer3 阻塞物追踪
         """
-        # 退出条件：START / B / LB 均可停止
-        if (self._controller_button_pressed('START')
-                or self._controller_button_pressed('B')
-                or self._controller_button_pressed('LB')):
+        # B / LB 始终优先于 START。只有断点待命时，START 才用于接管。
+        stop_pressed = self._controller_button_pressed("B") or self._controller_button_pressed("LB")
+        start_pressed = self._controller_button_pressed("START")
+        if start_pressed and not stop_pressed and self._autonav is not None:
+            mode = self._autonav.mode.value
+            if mode == "capturing_checkpoint":
+                self._log_prompt("[AutoNav] 正在保存断点，保存完成后可按 START 接管")
+                return
+            if mode in ("wait_retreat", "wait_return", "wait_resume") and self._autonav.get_status()["has_checkpoint"]:
+                self._log_prompt("[AutoNav] 手柄 START → 手动接管，保留当前断点")
+                self._transition_to_manual()
+                return
+        if stop_pressed or start_pressed:
             if self.voice_window:
-                self.voice_window.push_log("[AI] 手柄停止 → 回到空闲")
+                self.voice_window.push_log("[AI] 手柄停止 → 回到空闲，本次任务已结束")
             self._stop_autonav()
             self._transition_to_idle()
             return
@@ -2744,15 +2797,16 @@ class VisionRobotStateMachine:
             try:
                 # 记录当前实际电机位置作为序列起点
                 try:
-                    _cur = self.motors.get_cached_angles()
+                    _cur = self.motors.get_angles(strict=True)
                     start_angles = (float(_cur[0]), float(_cur[1]), float(_cur[2]))
-                except Exception:
-                    start_angles = (0.0, 0.0, 0.0)
+                except Exception as exc:
+                    raise RuntimeError("无法读取真实起点，导航未启动") from exc
                 self._autonav = _AutoNavController(
                     demo_dir    = demo_dir,
                     motor_group = self.motors,
                     enable_junction = self._autonav_enable_layer2,
                     enable_obstruction = self._autonav_enable_layer3,
+                    recover_via_origin=True,
                 )
                 if self._autonav_full_inspection:
                     self._autonav.start_inspection(
@@ -2799,59 +2853,96 @@ class VisionRobotStateMachine:
                 self._transition_to_idle()
                 return
 
-        # 读取当前电机角度
+        nav = self._autonav
+        self._ai_frame_counter += 1
+        fresh_feedback = self._ai_frame_counter % self._AI_CMD_INTERVAL == 0
         try:
-            if self._ai_frame_counter % self._AI_CMD_INTERVAL == 0:
-                _cur = self.motors.get_angles()
-            else:
-                _cur = self.motors.get_cached_angles()
-            _cur0, _cur1, _cur2 = float(_cur[0]), float(_cur[1]), float(_cur[2])
-        except Exception:
-            _cur0 = _cur1 = _cur2 = 0.0
+            strict_feedback = nav.enable_obstruction or nav.recover_via_origin or nav.mode.value in ("returning", "wait_resume")
+            angles = (self.motors.get_angles(strict=strict_feedback)
+                      if fresh_feedback else self.motors.get_cached_angles())
+            _cur0, _cur1, _cur2 = map(float, angles)
+        except Exception as exc:
+            self.motors.stop()
+            nav.fail_layer3("motor feedback failed")
+            self._log_prompt(f"[Layer3] 电机反馈失败，已停止：{exc}")
+            return
+
+        if not all(math.isfinite(angle) for angle in (_cur0, _cur1, _cur2)):
+            self.motors.stop()
+            nav.fail_layer3("motor feedback not finite")
+            return
 
         # AutoNav 单步推理
         try:
             # Layer 1 不依赖视觉；Layer 2/3 开启时读取视觉线程写入的共享快照。
             vis = _bc_get_vis() if _bc_get_vis else {}
-            decision = self._autonav.step(
+            if not isinstance(vis, dict) or "visual_timestamp" not in vis:
+                vis = {"visual_timestamp": 0.0}
+            decision = nav.step(
                 motor_angles = (_cur0, _cur1, _cur2),
                 visual       = vis,
+                motor_feedback_is_new=fresh_feedback,
             )
         except Exception as e:
             if self.voice_window:
                 self.voice_window.push_log(f"[AI] AutoNav 推理异常: {e}")
             import traceback
             print(f"[AI] AutoNav 推理详情:\n{traceback.format_exc()}")
+            if nav.get_status()["has_checkpoint"]:
+                self.motors.stop()
+                nav.fail_layer3("invalid perception or navigation input")
+                return
             self._stop_autonav()
             self._transition_to_idle()
             return
 
         previous_nav_mode = self._autonav_last_mode
         current_nav_mode = decision.mode.value
-        if current_nav_mode != previous_nav_mode:
-            if self.voice_window and current_nav_mode == "clearing":
-                self.voice_window.push_log(
-                    f"[Layer3] 阻塞物面积 {decision.obstruction_area:.1%} "
-                    f"超过阈值，暂停轨迹并保存断点 {decision.checkpoint_step}"
-                )
-            elif self.voice_window and current_nav_mode == "returning":
-                self.voice_window.push_log(
-                    f"[Layer3] 已确认阻塞物清除，返回轨迹断点 "
-                    f"{decision.checkpoint_step}"
-                )
-            elif (
-                self.voice_window
-                and current_nav_mode == "navigating"
-                and previous_nav_mode == "returning"
-            ):
-                self.voice_window.push_log(
-                    f"[Layer3] 已回到断点 {decision.checkpoint_step}，继续自主巡检"
-                )
-            self._autonav_last_mode = current_nav_mode
+        self._autonav_last_mode = current_nav_mode
+        stop_messages = {
+            "clearing": "已冻结动作序列，开始限幅转向追踪。可切换手动或断电维护接管",
+            "wait_retreat": "断点已保存。可撤回原点、按 START 原地接管，或在原位点继续",
+            "wait_return": "自动返回已暂停，可点击返回断点",
+            "wait_recovery_view": "画面过期或不可用，已停止移动，等待实时画面",
+            "wait_resume": "三轴位置已到位，请点击确认继续巡检",
+            "fault": "自动动作已停止。可切换手动模式处理",
+            "paused": "动作已暂停",
+        }
+        mode_changed = current_nav_mode != previous_nav_mode
+        if mode_changed and current_nav_mode in stop_messages:
+            if not (previous_nav_mode == "capturing_checkpoint" and current_nav_mode == "wait_retreat"):
+                self.motors.stop()
+            message = stop_messages[current_nav_mode]
+            nav_status = nav.get_status()
+            if current_nav_mode in ("wait_return", "wait_retreat") and nav_status["checkpoint_status"] == "recovery_view_unavailable":
+                message = ("稍后可点返回断点，从暂停位置接着走" if current_nav_mode == "wait_return"
+                           else "稍后可点撤回原点，从暂停位置接着走")
+            if current_nav_mode == "wait_retreat" and nav_status["checkpoint_status"] == "retreat_requires_advance":
+                message = "撤回已停住：下一点需要向前推进。断点已保留，可原地切换手动模式"
+            if current_nav_mode == "wait_return":
+                reason = nav_status["checkpoint_status"]
+                if reason == "recovery_view_unavailable":
+                    message = "未等到新画面，路线已保留。画面恢复后可再点返回断点"
+                elif not nav_status["manual_recovery"] and previous_nav_mode == "retreating":
+                    message = "已到原点并保存撤回路线。处理完成后点击返回断点"
+            if current_nav_mode in ("wait_return", "wait_retreat") and nav_status["checkpoint_status"] == "recovery_motor_stalled":
+                message = "三轴反馈停止接近回程点，自动移动已暂停，路线已保留"
+            detail = nav_status["checkpoint_detail"]
+            self._log_prompt(
+                f"[AutoNav] {message}（步 {decision.checkpoint_step}）{decision.info}"
+                + (f"。{detail}" if detail else "")
+            )
+            self._publish_checkpoint_prompt(current_nav_mode, message, decision)
 
-        # ── 停止条件检查 ────────────────────────────────────────
-        # 暂停时位置模式继续保持当前角度，等待 UI 再次点击“恢复”。
-        if decision.mode.value == "paused":
+        if previous_nav_mode == "wait_recovery_view" and current_nav_mode in ("retreating", "returning"):
+            self._log_prompt("[AutoNav] 新画面已恢复，沿原路线继续移动")
+
+        if current_nav_mode in (
+            "paused", "capturing_checkpoint", "wait_retreat", "wait_return", "wait_resume", "wait_recovery_view", "fault",
+        ):
+            return
+        if mode_changed and current_nav_mode == "clearing":
+            # 停止旧动作命令后，等下一次反馈再发送追踪指令。
             return
         # 1) 序列播放完毕（DONE）
         if not decision.active or decision.mode.value == "done":
@@ -2885,19 +2976,32 @@ class VisionRobotStateMachine:
                   f"mode={decision.mode.value} Δ=({decision.delta_m0:.2f},{decision.delta_m1:.2f},{decision.delta_m2:.2f})"
                   f"{' obs' if decision.obstruction_detected else ''}")
 
+        recovery_info = ""
+        if current_nav_mode in ("retreating", "returning"):
+            if decision.recovery_error is not None:
+                error_text = ", ".join(f"{value:+.1f}" for value in decision.recovery_error)
+                recovery_info = (
+                    f"剩余 {decision.recovery_remaining} 个回程点 | "
+                    f"三轴实测 ({_cur0:.1f}, {_cur1:.1f}, {_cur2:.1f})° | "
+                    f"本点误差 ({error_text})°"
+                )
+            else:
+                recovery_info = decision.info
+
         # 更新 UI 导航进度
         if self.voice_window:
             progress = (decision.step / decision.total_steps * 100) if decision.total_steps > 0 else 0
-            mode_names = {"navigating": "路径导航", "settling": "等待到位", "paused": "已暂停", "clearing": "阻塞清除", "returning": "返回断点", "done": "完成"}
+            mode_names = {"navigating": "路径导航", "settling": "等待到位", "paused": "已暂停", "clearing": "阻塞追踪", "retreating": "撤回原点", "returning": "返回断点", "done": "完成"}
             status = mode_names.get(decision.mode.value, decision.mode.value)
             self.voice_window.queue.put({
                 "type": "nav_progress",
                 "data": {
                     "status": status,
+                    "checkpoint_prompt": current_nav_mode,
                     "progress": progress,
                     "step": decision.step,
                     "total": decision.total_steps,
-                    "info": (
+                    "info": recovery_info or (
                         f"全流程: {decision.route_stage} | "
                         f"电机: ({_cur0:.1f}, {_cur1:.1f}, {_cur2:.1f})"
                         if self._autonav_full_inspection else
@@ -2907,39 +3011,41 @@ class VisionRobotStateMachine:
                 }
             })
 
-        # ── 限频发送电机指令（每 _AI_CMD_INTERVAL 帧发一次，约20Hz）──
-        self._ai_frame_counter += 1
-        if self._ai_frame_counter % self._AI_CMD_INTERVAL == 0:
-            m0_ok = True
+        # 串口发送前重新检查任务归属，避免切换模式后下发旧目标。
+        if fresh_feedback and self.state == "AIAuto" and self._autonav is nav:
+            layer3_motion = current_nav_mode in ("clearing", "retreating", "returning")
+            axes = (1, 2) if current_nav_mode == "clearing" else (0, 1, 2)
+            targets = (decision.target_m0, decision.target_m1, decision.target_m2)
             try:
-                self.motors.set_motor_position(0, decision.target_m0, max_speed=_AUTONAV_MOTOR_SPEED[0])
-            except Exception:
-                m0_ok = False
-            try:
-                self.motors.set_motor_position(1, decision.target_m1, max_speed=_AUTONAV_MOTOR_SPEED[1])
-            except Exception:
-                pass
-            try:
-                self.motors.set_motor_position(2, decision.target_m2, max_speed=_AUTONAV_MOTOR_SPEED[2])
-            except Exception:
-                pass
-
-            # M0 连续串口失败自动退出
-            if not m0_ok:
+                for axis in axes:
+                    speed = _AUTONAV_MOTOR_SPEED[axis]
+                    self.motors.set_motor_position(
+                        axis, targets[axis],
+                        max_speed=speed / 2 if layer3_motion else speed,
+                        strict=True,
+                    )
+                self._ai_motor_fail_count = 0
+                if nav.recover_via_origin and current_nav_mode in ("navigating", "settling"):
+                    nav.record_navigation_feedback(tuple(self.motors.get_cached_angles()))
+            except Exception as exc:
                 self._ai_motor_fail_count += 1
-                if self._ai_motor_fail_count >= self._AI_MAX_FAIL:
-                    if self.voice_window:
-                        self.voice_window.push_log(
-                            f"[AI] M0 串口连续失败 {self._AI_MAX_FAIL} 次 → 自动停止"
-                        )
+                if layer3_motion:
+                    self.motors.stop()
+                    nav.fail_layer3(f"motor command failed: {exc}")
+                elif self._ai_motor_fail_count >= self._AI_MAX_FAIL:
                     self._stop_autonav()
                     self._transition_to_idle()
-                    return
-            else:
-                self._ai_motor_fail_count = 0
+                self._log_prompt(f"[AI] 电机指令失败：{exc}")
+                return
 
-        # UI 状态显示：前 10 步每步都输出，之后每 30 步一次
-        if self.voice_window:
+        if self.voice_window and recovery_info:
+            now = time.monotonic()
+            if mode_changed or now - getattr(self, "_last_recovery_log_at", 0.0) >= 1.0:
+                self._last_recovery_log_at = now
+                self.voice_window.push_log(f"[回位｜断点步 {decision.step}] {recovery_info}")
+
+        # 正常巡检按步号记录，回位期间使用上面的限频进度日志。
+        if self.voice_window and not recovery_info:
             goal_code = _BC_PATHS.get(self._bc_goal_id, ('?', '?'))[0]
             if decision.step <= 10 or decision.step % 30 == 0:
                 self.voice_window.push_log(
@@ -3110,6 +3216,7 @@ class VisionRobotStateMachine:
         return False
 
     def _perform_angle_return(self) -> None:
+        self._stop_autonav()
         print(f"\n{get_time()}-触发角度归零...")
         while not self.motors.angle_return():
             busy_maintain_target_frequency(60, time.perf_counter())
@@ -3122,6 +3229,7 @@ class VisionRobotStateMachine:
         print(f"{get_time()}-角度归零完成")
 
     def _set_zero_point(self) -> None:
+        self._stop_autonav()
         print(f"{get_time()}-设定当前位置为零点（写入ROM，三轴同步，保持手动模式）...")
         self.motors.set_current_position_as_zero_point()  # ★ 三轴（M0/M1/M2）均写入零点
         # 写入 ROM 后：重置三轴软件缓存目标，确保与电机实际零位一致
@@ -3208,14 +3316,18 @@ class VisionRobotStateMachine:
             return 0.0
 
     def _transition_to_idle(self) -> None:
+        if self.state == "AIAuto":
+            self._stop_autonav()
         self.state = 'Idle'
         self.on_enter_Idle()
 
     def _transition_to_manual(self) -> None:
+        self._preserve_autonav_for_operator(select_local=True)
         self.state = 'ManualControl'
         self.on_enter_ManualControl()
 
     def _transition_to_vision(self) -> None:
+        self._stop_autonav()
         self.state = 'VisionControl'
         self.on_enter_VisionControl()
 
@@ -3229,14 +3341,14 @@ class VisionRobotStateMachine:
             if self._autonav_enable_layer2:
                 enabled_layers.append("Layer 2 近中心微调")
             if self._autonav_enable_layer3:
-                enabled_layers.append("Layer 3 阻塞物清除")
+                enabled_layers.append("Layer 3 阻塞物追踪")
             layer_text = " + ".join(enabled_layers)
             print(f"{get_time()}-进入全流程自主巡检模式（{layer_text}）")
             if self.voice_window:
                 self.voice_window.push_log(
                     f"[AI] 进入全流程自主巡检（{layer_text}）"
                 )
-                self.voice_window.push_log("[AI] START/B/LB → 停止回到空闲")
+                self.voice_window.push_log("[AI] 运行时 START/B/LB 停止；断点待命时 START 手动接管")
                 self.voice_window.update_state(
                     "AIAuto", f"{len(self._autonav_inspection_route or ())} 个动作→TR"
                 )
@@ -3246,7 +3358,7 @@ class VisionRobotStateMachine:
         print(f"{get_time()}-进入 AI 自主巡检模式 → 目标: [{goal_code}] {goal_name}")
         if self.voice_window:
             self.voice_window.push_log(f"[AI] 进入自主巡检 → [{goal_code}] {goal_name}")
-            self.voice_window.push_log("[AI] START/B/LB → 停止回到空闲")
+            self.voice_window.push_log("[AI] 运行时 START/B/LB 停止；断点待命时 START 手动接管")
             self.voice_window.update_state("AIAuto", f"目标: {goal_code} {goal_name}")
 
     def _transition_to_ai_auto(
@@ -3255,6 +3367,9 @@ class VisionRobotStateMachine:
         return_origin: bool = False,
         full_inspection: bool = False,
     ) -> None:
+        if goal_id is None and self._autonav is not None and self._autonav.mode.value in ("wait_retreat", "wait_return"):
+            self._log_prompt("[AutoNav] 存在待恢复断点，请使用当前断点操作按钮")
+            return
         if goal_id is not None:
             self._bc_goal_id = goal_id
             if self._bc_runner is not None:
@@ -3273,6 +3388,9 @@ class VisionRobotStateMachine:
         self.on_enter_AIAuto()
 
     def _transition_to_poweroff(self) -> None:
+        self._preserve_autonav_for_operator()
+        if self._autonav is not None and self._autonav.recording_manual_trace:
+            self._autonav.discard_manual_trace()
         self.state = 'PowerOff'
         self.on_enter_PowerOff()
 
@@ -3503,7 +3621,7 @@ class VisionRobotStateMachine:
             self.voice_window.push_log(
                 "[自主巡检] Layer 3："
                 + (
-                    "大面积阻塞物抢占清除与断点续航已开启"
+                    "阻塞物限幅转向跟踪与断点续航已开启"
                     if enable_layer3 else "关闭"
                 )
             )
@@ -3583,32 +3701,143 @@ class VisionRobotStateMachine:
         # 进入 AI 自动模式
         self._transition_to_ai_auto(goal_id=goal_id)
 
-    def _on_nav_ui_pause(self) -> None:
-        """UI 暂停/恢复导航回调"""
-        if self._autonav is None:
-            if self.voice_window:
-                self.voice_window.push_log("[导航] 当前无可用导航")
+    def _publish_checkpoint_prompt(self, mode, message, decision=None) -> None:
+        if self.voice_window:
+            status = self._autonav.get_status() if self._autonav is not None else {}
+            self.voice_window.queue.put({
+                "type": "nav_progress",
+                "data": {
+                    "status": "断点恢复",
+                    "checkpoint_prompt": mode,
+                    "info": message,
+                    "step": decision.step if decision else status.get("step", 0),
+                    "total": decision.total_steps if decision else status.get("total_steps", 0),
+                    "progress": (decision.progress if decision else status.get("progress", 0.0)) * 100,
+                },
+            })
+
+    def _sample_manual_checkpoint_trace(self) -> None:
+        nav = self._autonav
+        if nav is None or not nav.recording_manual_trace:
             return
-        
-        mode = self._autonav._mode if hasattr(self._autonav, '_mode') else None
-        if mode and mode.value == "paused":
-            self._autonav.resume()
-            if self.voice_window:
-                self.voice_window.push_log("[导航] 已恢复")
-        elif mode and mode.value == "navigating":
-            self._autonav.pause()
-            if self.voice_window:
-                self.voice_window.push_log("[导航] 已暂停")
+        now = time.monotonic()
+        if now - self._manual_trace_sample_at < CHECKPOINT_TRACE_SAMPLE_INTERVAL_S:
+            return
+        self._manual_trace_sample_at = now
+        try:
+            angles = self.motors.get_angles(strict=True)
+            nav.record_manual_trace(angles)
+            if not nav.recording_manual_trace:
+                reason = nav.get_status()["trace_failure"]
+                self._log_prompt(f"[AutoNav] 手动路线记录已中断：{reason}")
+        except Exception as exc:
+            self._log_prompt(f"[AutoNav] 本次三轴反馈读取失败，将检查下一次反馈的连续性：{exc}")
+
+    def _preserve_autonav_for_operator(self, *, select_local: bool = False) -> None:
+        if self._autonav is None:
+            return
+        self.motors.stop()
+        nav = self._autonav
+        angles = None
+        visual = {}
+        if (self.state == "AIAuto" and not nav.get_status()["has_checkpoint"]
+                or select_local and nav.recover_via_origin
+                or nav.mode.value in ("retreating", "returning")):
+            try:
+                angles = self.motors.get_angles(strict=True)
+                visual = _bc_get_vis() if _bc_get_vis else {}
+            except Exception as exc:
+                self._log_prompt(f"[AutoNav] 保存接管断点失败：{exc}")
+        if nav.hand_off_checkpoint(angles, visual):
+            if select_local and angles is not None and nav.select_manual_checkpoint_recovery(angles):
+                self._manual_trace_sample_at = time.monotonic()
+                message = "已原地手动接管并开始记录。操作完成后点击返回断点"
+            elif nav.mode.value == "wait_resume":
+                message = "已回到断点，等待确认继续巡检"
+            elif nav.mode.value == "wait_retreat":
+                message = ("已保留断点。当前位置无法与断点或已记录的撤回路线衔接" if select_local
+                           else "已保存断点，可确认撤回原点，或切换手动模式原地接管")
+            else:
+                message = "已保留断点。操作完成后点击返回断点"
+            self._publish_checkpoint_prompt(nav.mode.value, message)
+            self._log_prompt(f"[AutoNav] {message}")
         else:
-            if self.voice_window:
-                self.voice_window.push_log(f"[导航] 当前状态无法暂停: {mode}")
+            self._stop_autonav()
+
+    def _confirm_autonav_checkpoint(self, expected: str) -> None:
+        nav = self._autonav
+        if nav is not None and nav.mode.value == "capturing_checkpoint":
+            self._log_prompt("[AutoNav] 正在等待三轴停稳和新画面，请稍候")
+            return
+        continue_requested = expected == "continue"
+        if continue_requested and nav is not None:
+            expected = nav.mode.value
+            if expected == "paused" and self.state == "AIAuto":
+                nav.resume()
+                return
+        if nav is None or nav.mode.value != expected or self._is_action_playing() or expected not in (
+            "wait_retreat", "wait_return", "wait_resume",
+        ):
+            self._log_prompt("[AutoNav] 当前没有可确认的断点步骤")
+            return
+        if self.state == "PowerOff":
+            self._log_prompt("[AutoNav] 请先按 START 退出断电维护，再确认断点回位")
+            return
+        if self.state not in ("AIAuto", "Idle", "ManualControl"):
+            return
+        if self.state != "AIAuto":
+            self.motors.stop()
+        self._clear_manual_inputs()
+        try:
+            angles = self.motors.get_angles(strict=True)
+            visual = _bc_get_vis() if _bc_get_vis else {}
+            if continue_requested and expected == "wait_retreat":
+                if not nav.select_manual_checkpoint_recovery(angles):
+                    message = "当前位置无法与已记录路线衔接，自动返回仍暂停"
+                    self._log_prompt(f"[AutoNav] {message}")
+                    self._publish_checkpoint_prompt(expected, message)
+                    return
+                expected = "wait_return"
+            if self.state == "ManualControl" and nav.recording_manual_trace:
+                nav.record_manual_trace(angles)
+            confirmed = nav.confirm_checkpoint(nav.mode, angles, visual)
+        except Exception as exc:
+            self._log_prompt(f"[AutoNav] 断点反馈读取失败：{exc}")
+            return
+        if not confirmed:
+            status = nav.get_status()
+            reason = status["checkpoint_status"]
+            reasons = {
+                "live_view_stale": "没有最新画面，等待画面恢复",
+                "live_view_obstructed": "当前画面仍有阻塞目标",
+                "checkpoint_view_unavailable": "实时画面不可用",
+                "origin_path_unavailable": "没有连续的原点路线或撤回记录，无法自动回位",
+                "origin_position_mismatch": "三轴未处于已记录的原点位置",
+                "return_path_unavailable": "当前位置超出近距离回位范围，且没有连续的回程记录",
+                "return_start_mismatch": "当前位置与回程起点不一致",
+                "return_hold_position_mismatch": "三轴已离开回程暂停位置，暂不能接着返回",
+                "recovery_motor_stalled": "电机角度反馈未变化，自动移动已暂停",
+                "checkpoint_position_mismatch": "三轴位置超出断点容差，已拒绝启动自动移动",
+            }
+            message = reasons.get(reason, "回位条件未满足")
+            detail = status["checkpoint_detail"]
+            self._log_prompt(f"[AutoNav] {message}" + (f"。{detail}" if detail else ""))
+            self._publish_checkpoint_prompt(nav.mode.value, message)
+            return
+        self.state = "AIAuto"
+        self._autonav_last_mode = None
+        self._update_voice_state("AIAuto")
+        self._log_prompt({
+            "wait_retreat": "[AutoNav] 操作者已确认撤回原点",
+            "wait_return": "[AutoNav] 已授权开始自动返回断点，尚未到达断点",
+            "wait_resume": "[AutoNav] 操作者已确认，继续尚未播放的动作",
+        }[expected])
+
+    def _on_nav_ui_pause(self) -> None:
+        self.ui_command_queue.put(("nav_pause", "暂停按钮"))
 
     def _on_nav_ui_stop(self) -> None:
-        """UI 停止导航回调"""
-        self._stop_autonav()
-        self._transition_to_idle()
-        if self.voice_window:
-            self.voice_window.push_log("[导航] 已停止")
+        self.ui_command_queue.put(("stop", "导航停止按钮"))
 
     def _is_action_playing(self) -> bool:
         """判断是否正在执行动作导航（播放/暂停/倒放）"""
@@ -3851,6 +4080,12 @@ class VisionRobotStateMachine:
         - 对 M0/M1 使用速度控制可以保证响应更快、并避免频繁位置设置导致的抖动或通信开销；
         - 对 M2 使用位置控制以保证俯仰角的稳定性与精度；当位置变化微小或未生效时再使用短脉冲补偿。
         """
+        trace_control = self._autonav is not None and self._autonav.manual_checkpoint_control
+        if trace_control:
+            forward_limit, horizontal_limit, _ = CHECKPOINT_MANUAL_MAX_SPEED
+            forward_speed = self._clamp(forward_speed, forward_limit)
+            horizontal_speed = self._clamp(horizontal_speed, horizontal_limit)
+
         try:
             # ------------------------
             # M0: 前进/后退（速度控制）
@@ -3883,7 +4118,9 @@ class VisionRobotStateMachine:
                 with self.manual_input_lock:
                     d2 = vertical_speed * self.m2_sensitivity_multiplier
                 # d2(°/frame) × 60Hz = °/s 速度命令；speed=0 时 _apply_limited_speed 内部自动 stop()
-                m2_spd = max(-M2_SPEED_COEFF, min(M2_SPEED_COEFF, d2 * 60.0))
+                m2_speed_limit = CHECKPOINT_MANUAL_MAX_SPEED[2] if trace_control else M2_SPEED_COEFF
+                d2 = self._clamp(d2, m2_speed_limit / 60.0)
+                m2_spd = d2 * 60.0
                 self.motors.map_vertical(m2_spd)  # 读真实位置 + 精准限位 + 速度控制
                 # 软件缓存同步（仅供显示，不再作为限位依据）
                 limit_lo, limit_hi = self.motors.m2_limit
@@ -4022,6 +4259,42 @@ class VisionRobotStateMachine:
 
     def _execute_voice_command(self, command: str, raw_text: str) -> None:
         next_state = None
+        if command.startswith("nav_checkpoint_"):
+            self._confirm_autonav_checkpoint(command.removeprefix("nav_checkpoint_"))
+            return
+        if command == "nav_pause":
+            nav = self._autonav
+            if self.state != "AIAuto" or nav is None:
+                return
+            mode = nav.mode.value
+            if nav.begin_origin_pause():
+                self.motors.stop()
+                self._autonav_last_mode = "capturing_checkpoint"
+                self._publish_checkpoint_prompt(
+                    "capturing_checkpoint", "已暂停，正在等待电机停稳并保存断点画面",
+                )
+            elif mode == "navigating":
+                nav.pause()
+                self.motors.stop()
+            elif mode in ("returning", "retreating", "wait_recovery_view"):
+                self.motors.stop()
+                try:
+                    angles = self.motors.get_angles(strict=True)
+                except Exception as exc:
+                    nav.fail_layer3(f"pause feedback unavailable: {exc}")
+                    self._log_prompt(f"[AutoNav] 已停止电机，读取暂停位置失败：{exc}")
+                    return
+                if nav.hand_off_checkpoint(angles):
+                    self._autonav_last_mode = nav.mode.value
+                    message = ("已暂停撤回，路线已保留，可再次点撤回原点"
+                               if nav.mode.value == "wait_retreat" else
+                               "已暂停回位，路线已保留，可再次点返回断点")
+                    self._publish_checkpoint_prompt(nav.mode.value, message)
+                    self._log_prompt(f"[AutoNav] {message}")
+                else:
+                    nav.fail_layer3("invalid pause motor feedback")
+            # A pause request at a waiting checkpoint leaves that state intact.
+            return
         if command == "manual":
             next_state = "手动控制"
             self._transition_to_manual()
@@ -4030,7 +4303,12 @@ class VisionRobotStateMachine:
             self._transition_to_vision()
         elif command == "idle":
             next_state = "空闲保持"
-            self._transition_to_idle()
+            if self.state == "AIAuto" and self._autonav is not None and self._autonav.recover_via_origin:
+                self._preserve_autonav_for_operator()
+                self.state = "Idle"
+                self.on_enter_Idle()
+            else:
+                self._transition_to_idle()
         elif command == "zero":
             next_state = "执行角度归零"
             self._perform_angle_return()

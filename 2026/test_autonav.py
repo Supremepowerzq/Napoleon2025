@@ -183,74 +183,26 @@ def test_layer2_junction_guide():
 # ════════════════════════════════════════════════════════════════
 def test_layer3_obstruction_handler():
     from AutoNav.obstruction_handler import ObstructionHandler, HandlerState
-    from AutoNav.config import OBSTRUCTION_CLEAR_FRAMES, RETURN_TOLERANCE_DEG
 
-    section("Layer 3 - ObstructionHandler  (state machine & resume)")
+    cur = (-100.0, 20.0, -50.0)
+    handler = ObstructionHandler(clear_frames=2)
+    handler.save_checkpoint(cur, sequence_step=42)
+    handler.start_clearing(cur)
+    assert handler.checkpoint.sequence_step == 42
 
-    oh = ObstructionHandler()
-    check(oh.state == HandlerState.IDLE, "initial state IDLE")
-    check(oh.checkpoint is None, "no initial checkpoint")
+    def update(detected=False):
+        return handler.update(detected, 0.3, 0.1, 50.0, cur)
 
-    # 3.2 - save_checkpoint + start_clearing
-    oh.save_checkpoint(motor_angles=(-100.0, 20.0, -50.0), sequence_step=42)
-    oh.start_clearing(current_motor_angles=(-100.0, 20.0, -50.0))
-    check(oh.state == HandlerState.CLEARING, "after checkpoint -> CLEARING")
-    check(oh.checkpoint.sequence_step == 42, f"checkpoint step=42  actual={oh.checkpoint.sequence_step}")
-    check(np.allclose(oh.checkpoint.motor_angles, [-100, 20, -50], atol=0.1),
-          f"checkpoint angles saved  {oh.checkpoint.motor_angles}")
-
-    # 3.3 - persistent detection -> still CLEARING
-    for i in range(5):
-        d = oh.update(
-            obstruction_detected=True,
-            obstruction_cx=0.3,
-            obstruction_cy=0.1,
-            depth_mean_mm=50.0,
-            current_motor_angles=(-110.0 + i, 25.0, -55.0),
-        )
-        check(d.state == HandlerState.CLEARING,
-              f"persistent detection step{i} still CLEARING  d.info='{d.info[:50]}'")
-
-    # 3.4 - vanish N frames -> RETURNING
-    cleared = False
-    for i in range(OBSTRUCTION_CLEAR_FRAMES + 2):
-        d = oh.update(
-            obstruction_detected=False,
-            obstruction_cx=0.0,
-            obstruction_cy=0.0,
-            depth_mean_mm=50.0,
-            current_motor_angles=(-110.0, 25.0, -55.0),
-        )
-        if d.state == HandlerState.RETURNING:
-            cleared = True
-            check(True, f"vanish {OBSTRUCTION_CLEAR_FRAMES} frames -> RETURNING (i={i})")
-            break
-    check(cleared, "did not switch to RETURNING within expected frames")
-
-    # 3.5 - immediate resume when current pos == checkpoint
-    cur = oh.checkpoint.motor_angles.copy()
-    d = oh.update(
-        obstruction_detected=False, obstruction_cx=0.0, obstruction_cy=0.0,
-        depth_mean_mm=50.0, current_motor_angles=tuple(cur),
-    )
-    check(d.resumed is True, f"at checkpoint -> resumed=True  actual={d.resumed}")
-    check(d.state == HandlerState.IDLE, f"at checkpoint -> state=IDLE  actual={d.state}")
-
-    # 3.6 - checkpoint == start position -> first update after clear
-    # should immediately mark resumed (path label 0.0 case from a fresh start)
-    oh.reset()
-    oh.save_checkpoint(motor_angles=(0.0, 0.0, 0.0), sequence_step=10)
-    oh.start_clearing(current_motor_angles=(0.0, 0.0, 0.0))
-    # Fake 15+ frames of no obstruction so it transitions to RETURNING
-    for _ in range(OBSTRUCTION_CLEAR_FRAMES + 1):
-        d = oh.update(obstruction_detected=False, obstruction_cx=0.0, obstruction_cy=0.0,
-                      depth_mean_mm=50.0, current_motor_angles=(0.0, 0.0, 0.0))
-    # The very same call that flipped to RETURNING also should have set resumed=True
-    # because the current position equals the checkpoint exactly.
-    # (Note: in practice the previous calls may not have set resumed since they were
-    # still in CLEARING.)  We assert that the LAST update ended in resumed=True.
-    check(d.resumed is True, "after vanish + at-checkpoint -> final update has resumed=True")
-    check(d.state == HandlerState.IDLE, "post-return state -> IDLE")
+    assert update(True).delta_m0 == 0
+    assert update().state == HandlerState.CLEARING
+    assert update().state == HandlerState.WAIT_RETURN
+    assert not update().resumed
+    assert handler.confirm(cur)
+    for _ in range(handler.return_stable_frames):
+        decision = update()
+    assert decision.state == HandlerState.WAIT_RESUME
+    assert not decision.resumed
+    assert handler.confirm(cur)
 
 
 # ════════════════════════════════════════════════════════════════
@@ -275,49 +227,6 @@ def test_integration_autonav_controller():
         if d.mode == NavMode.DONE:
             break
 
-    # 4.2 - obstruction appears -> CLEARING
-    ctrl2 = AutoNavController(demo_dir=DEMO_DIR, motor_group=None)
-    ctrl2.start(path_label=2, current_motor_angles=(0.0, 0.0, 0.0))
-    cur_angles = (0.0, 0.0, 0.0)
-    for i in range(10):
-        d = ctrl2.step(motor_angles=cur_angles, visual={})
-        cur_angles = (d.target_m0, d.target_m1, d.target_m2)
-
-    d = ctrl2.step(
-        motor_angles=cur_angles,
-        visual={
-            "obstruction_detected": True,
-            "obstruction_cx": 0.2, "obstruction_cy": 0.1,
-            "depth_mean_mm": 50.0,
-        },
-    )
-    check(d.mode == NavMode.CLEARING,
-          f"obstruction detected -> CLEARING  actual={d.mode.value}  info='{d.info}'")
-    check(ctrl2._obstruction.checkpoint is not None, "checkpoint saved")
-    saved_step = ctrl2._obstruction.checkpoint.sequence_step
-    print(f"  [INFO] checkpoint step={saved_step}  angles={tuple(ctrl2._obstruction.checkpoint.motor_angles.round(1))}")
-
-    # 4.3 - simulate 15 frames of no obstruction -> RETURNING
-    for i in range(20):
-        d = ctrl2.step(
-            motor_angles=(d.target_m0, d.target_m1, d.target_m2),
-            visual={
-                "obstruction_detected": False,
-                "obstruction_cx": 0.0, "obstruction_cy": 0.0,
-                "depth_mean_mm": 30.0,
-            },
-        )
-        if d.mode == NavMode.RETURNING:
-            print(f"  [INFO] step{i}: enter RETURNING  info='{d.info}'")
-        if d.mode == NavMode.NAVIGATING:
-            check(True, f"cleared -> back to NAVIGATING (step{i})  resume_from={saved_step}")
-            break
-
-    # 4.4 - after resume, current_step should be >= saved_step
-    if ctrl2._player is not None:
-        cur = ctrl2._player.current_step
-        check(cur >= saved_step,
-              f"after resume current_step={cur} >= saved_step={saved_step}")
 
 
 # ════════════════════════════════════════════════════════════════

@@ -25,6 +25,7 @@ try:
     _2026_dir = os.path.dirname(os.path.abspath(__file__))
     if _2026_dir not in sys.path:
         sys.path.insert(0, _2026_dir)
+    from AutoNav.config import CHECKPOINT_VIEW_SIZE
     from BC.data_collector import update_visual_features as _bc_update_vis
     _BC_VIS_AVAILABLE = True
 except Exception as _bc_e:
@@ -142,6 +143,52 @@ _BRONCH_CONFIRM_FRAMES = {
     ('RML', 'BI'): 1, ('RLL', 'BI'): 1,
     ('LUB', 'LMB'): 1, ('LLB', 'LMB'): 1,
 }
+
+# 仿体阻塞物颜色配置。旧蓝色标记物可切换为 "blue_marker"。
+OBSTRUCTION_PROFILE = "white_foam"
+FOAM_WHITE_S_MAX = 65
+FOAM_WHITE_V_MIN = 155
+FOAM_TINTED_S_MAX = 115
+FOAM_TINTED_V_MIN = 108
+FOAM_LOCAL_S_DROP = 13
+FOAM_EDGE_FRACTION = 0.045
+FOAM_MIN_AREA_FRACTION = 0.0008
+_FOAM_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+
+
+def find_white_foam(frame_bgr):
+    """Find bright neutral foam and pale foam against the surrounding wall."""
+    height, width = frame_bgr.shape[:2]
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    saturation, value = hsv[:, :, 1], hsv[:, :, 2]
+    window = max(3, int(min(height, width) * 0.15) | 1)
+    local_saturation = cv2.blur(saturation, (window, window))
+    saturation_drop = cv2.subtract(local_saturation, saturation)
+
+    neutral = (saturation <= FOAM_WHITE_S_MAX) & (value >= FOAM_WHITE_V_MIN)
+    pale = ((saturation <= FOAM_TINTED_S_MAX) & (value >= FOAM_TINTED_V_MIN)
+            & (saturation_drop >= FOAM_LOCAL_S_DROP))
+    blue, green, red = cv2.split(frame_bgr)
+    # Preserve a slight camera tint, but reject the cyan illuminated edge.
+    neutral_hue = (cv2.subtract(blue, red) <= 14) & (cv2.subtract(green, red) <= 12)
+    mask = ((neutral | pale) & neutral_hue).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _FOAM_KERNEL)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _FOAM_KERNEL)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    margin = max(2, round(min(height, width) * FOAM_EDGE_FRACTION))
+    min_area = FOAM_MIN_AREA_FRACTION * height * width
+    accepted = []
+    for contour in contours:
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        # Check the original component before cropping so clipped glare cannot
+        # create an apparently independent component at the edge of the ROI.
+        if (x <= margin or y <= margin
+                or x + box_width >= width - margin or y + box_height >= height - margin):
+            continue
+        if cv2.contourArea(contour) >= min_area:
+            accepted.append(contour)
+    return accepted
+
 
 class UnetPackage:
     def __init__(self, model_path=None,
@@ -675,7 +722,8 @@ class UnetPackage:
         safe_max_forward = 40
         # safe_max_turn = 8
 
-        print("Keys: ESC=Quit")
+        print("Keys: 1/2/3=Tracking mode, M=Foam mask, ESC=Quit")
+        show_foam_mask = False
         if self.enable_depth:
             print(f"Depth: scale={self.depth_scale}, advance>{self.depth_advance_mm}mm, stop<={self.depth_stop_mm}mm")
 
@@ -687,6 +735,7 @@ class UnetPackage:
                 print("Camera read failed, retrying...")
                 continue
 
+            frame_captured_at = time.monotonic()
             frame_count += 1
             if frame_count == 1:
                 print(f"Camera initialized, frame size: {frame_full.shape}")
@@ -792,8 +841,16 @@ class UnetPackage:
             hsv = cv2.cvtColor(frame_unet_output, cv2.COLOR_BGR2HSV)
             mask1 = cv2.inRange(hsv, lower_green0, upper_green0)
             contours1, hierarchy1 = cv2.findContours(mask1.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-            mask2 = cv2.inRange(hsv, lower_green, upper_green)
-            contours2, hierarchy2 = cv2.findContours(mask2.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            if OBSTRUCTION_PROFILE == "white_foam":
+                contours2 = find_white_foam(frame_cropped_raw)
+                if show_foam_mask:
+                    foam_mask = np.zeros(frame_cropped_raw.shape[:2], dtype=np.uint8)
+                    if contours2:
+                        cv2.drawContours(foam_mask, contours2, -1, 255, cv2.FILLED)
+                    cv2.imshow("White foam candidates", foam_mask)
+            else:
+                mask2 = cv2.inRange(hsv, lower_green, upper_green)
+                contours2, _ = cv2.findContours(mask2, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
 
             frame_height, frame_width = frame.shape[:2]
             total_pixels = frame_width * frame_height
@@ -1110,7 +1167,14 @@ class UnetPackage:
                         _pc_mm = _path_depth(1)
                         _pr_mm = _path_depth(2)
 
+                    checkpoint_frame = cv2.cvtColor(
+                        cv2.resize(frame_cropped_raw, (CHECKPOINT_VIEW_SIZE, CHECKPOINT_VIEW_SIZE),
+                                   interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY,
+                    ).tobytes()
                     _bc_update_vis(
+                        checkpoint_frame=checkpoint_frame,
+                        checkpoint_frame_timestamp=frame_captured_at,
                         obstruction_cx        = float(_s_cx),
                         obstruction_cy        = float(_s_cy),
                         obstruction_area      = float(_s_area),
@@ -1224,6 +1288,11 @@ class UnetPackage:
                     (8, h - 30), cv2.FONT_HERSHEY_DUPLEX, 0.42,
                     (255, 255, 255), 1, cv2.LINE_AA,
                 )
+            if OBSTRUCTION_PROFILE == "white_foam" and self._track_mode == 2:
+                foam_label = (f"Foam candidate: {percentage1:.1f}%"
+                              if obstruction_has_target else "Foam: no candidate")
+                cv2.putText(circular_unet, foam_label, (8, h - 30),
+                            cv2.FONT_HERSHEY_DUPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
             # 十字准星
             cv2.line(circular_unet, (center_x - 20, center_y), (center_x + 20, center_y), (0, 0, 255), 2)
             cv2.line(circular_unet, (center_x, center_y - 20), (center_x, center_y + 20), (0, 0, 255), 2)
@@ -1337,6 +1406,11 @@ class UnetPackage:
             if c in (ord('1'), ord('2'), ord('3')) and c != self._prev_key:
                 self._track_mode = c - ord('0')
                 set_tracking_mode(self._track_mode)
+
+            if OBSTRUCTION_PROFILE == "white_foam" and c in (ord('m'), ord('M')) and c != self._prev_key:
+                show_foam_mask = not show_foam_mask
+                if not show_foam_mask:
+                    cv2.destroyWindow("White foam candidates")
 
             self._prev_key = c
 
